@@ -5,9 +5,10 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
+from bs4 import BeautifulSoup
 from waste_collection_schedule import Collection, Icons  # type: ignore[attr-defined]
 
 _LOGGER = logging.getLogger(__name__)
@@ -53,6 +54,9 @@ ICON_MAP = {
 
 HEADERS = {"user-agent": "Mozilla/5.0"}
 MAX_FILE_BYTES = 1 * 1024 * 1024
+_HOST = "lazne.bohdanec.cz"
+_INTERSTITIAL_TEXT = "Pro zobrazení požadované stránky"
+_EXPIRY_WARNING_DAYS = 30
 NS = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 
 MONTHS = {
@@ -80,35 +84,101 @@ class Source:
         self._url = url
         self._file = file
         self._official_url = OFFICIAL_PAGE_URL
+        self._last_links: dict[str, int] = {}
+        self._last_dates: dict[int, dt.date] = {}
+        self._fallback_active = False
+        self._warned_end: dt.date | None = None
 
-    def fetch(self):
-        zf = None
-        session = requests.Session()
+    def fetch(self) -> list[Collection]:
         try:
-            if self._url:
-                zf = _open_zip_from_url(self._url, session)
-            elif self._file:
-                path = Path(self._file)
-                if not path.exists():
-                    raise FileNotFoundError(f"File '{path.resolve()}' not found")
-                if path.stat().st_size > MAX_FILE_BYTES:
-                    raise ValueError(
-                        f"XLSX file is too large (> {MAX_FILE_BYTES} bytes): {path.resolve()}"
-                    )
-                try:
-                    zf = zipfile.ZipFile(path)
-                except zipfile.BadZipFile as exc:
-                    raise ValueError(
-                        f"File is not a valid XLSX file: {path.resolve()}"
-                    ) from exc
-            else:
-                url = _discover_xlsx_url(self._official_url, session)
-                zf = _open_zip_from_url(url, session)
+            with requests.Session() as session:
+                if self._url:
+                    entries = self._parse_xlsx(_open_zip_from_url(self._url, session))
+                elif self._file:
+                    path = Path(self._file)
+                    if not path.exists():
+                        raise FileNotFoundError(f"File '{path.resolve()}' not found")
+                    if path.stat().st_size > MAX_FILE_BYTES:
+                        raise ValueError(
+                            f"XLSX file is too large (> {MAX_FILE_BYTES} bytes): {path.resolve()}"
+                        )
+                    try:
+                        entries = self._parse_xlsx(zipfile.ZipFile(path))
+                    except zipfile.BadZipFile as exc:
+                        raise ValueError(
+                            f"File is not a valid XLSX file: {path.resolve()}"
+                        ) from exc
+                else:
+                    entries = self._fetch_automatic(session)
         except requests.RequestException as exc:
             raise ValueError(
                 "Failed to download XLSX. Please check if the city webpage or XLSX link is still available."
             ) from exc
 
+        if not entries:
+            raise ValueError("XLSX contains no waste collection dates")
+        end = max(entry.date for entry in entries)
+        if (
+            end <= dt.date.today() + dt.timedelta(days=_EXPIRY_WARNING_DAYS)
+            and self._warned_end != end
+        ):
+            _LOGGER.warning(
+                "Waste collection calendar ends on %s; check for a new calendar", end
+            )
+            self._warned_end = end
+        return list({(entry.date, entry.type): entry for entry in entries}.values())
+
+    def _fetch_automatic(self, session: requests.Session) -> list[Collection]:
+        today = dt.date.today()
+        try:
+            links = _discover_xlsx_urls(self._official_url, session)
+        except (requests.RequestException, ValueError) as exc:
+            if not self._last_links:
+                raise
+            if not self._fallback_active:
+                _LOGGER.warning(
+                    "Calendar discovery failed; using last verified URLs: %s", exc
+                )
+            self._fallback_active = True
+            links = {
+                url: year
+                for url, year in self._last_links.items()
+                if self._last_dates[year] >= today
+            }
+            if not links:
+                raise ValueError(
+                    "Last verified waste collection calendars have expired"
+                ) from exc
+        else:
+            self._fallback_active = False
+
+        entries: list[Collection] = []
+        verified: dict[str, int] = {}
+        last_dates: dict[int, dt.date] = {}
+        for url, advertised_year in links.items():
+            calendar = self._parse_xlsx(_open_zip_from_url(url, session, official=True))
+            if not calendar:
+                raise ValueError("XLSX contains no waste collection dates")
+            year = calendar[0].date.year
+            if advertised_year is not None and advertised_year != year:
+                raise ValueError("Calendar year does not match the advertised year")
+            verified[url] = year
+            last_dates[year] = max(
+                last_dates.get(year, dt.date.min), max(entry.date for entry in calendar)
+            )
+            entries.extend(calendar)
+        if any(
+            last >= today and year not in last_dates
+            for year, last in self._last_dates.items()
+        ):
+            raise ValueError("Previously available calendar year is missing")
+        if max(last_dates.values(), default=dt.date.min) < today:
+            raise ValueError("Published waste collection calendars have expired")
+        self._last_links, self._last_dates = verified, last_dates
+        return entries
+
+    @staticmethod
+    def _parse_xlsx(zf: zipfile.ZipFile) -> list[Collection]:
         with zf:
             strings = _read_shared_strings(zf)
             sheet_xml = zf.read("xl/worksheets/sheet1.xml")
@@ -254,8 +324,36 @@ def _split_cell_ref(ref: str) -> tuple[str, int]:
     return m.group(1), int(m.group(2))
 
 
-def _open_zip_from_url(url: str, session: requests.Session) -> zipfile.ZipFile:
-    r = session.get(url, timeout=30, headers=HEADERS)
+def _official_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    return parsed.scheme == "https" and parsed.netloc.lower() == _HOST
+
+
+def _get_official(
+    url: str, session: requests.Session, headers: dict[str, str]
+) -> requests.Response:
+    for _ in range(4):
+        if not _official_url(url):
+            raise ValueError("Calendar link is outside the official city website")
+        response = session.get(url, timeout=30, headers=headers, allow_redirects=False)
+        if response.status_code not in (301, 302, 303, 307, 308):
+            response.raise_for_status()
+            return response
+        location = response.headers.get("Location")
+        if not location:
+            raise ValueError("City website returned a redirect without a location")
+        url = urljoin(url, location)
+    raise ValueError("Too many redirects on the city website")
+
+
+def _open_zip_from_url(
+    url: str, session: requests.Session, *, official: bool = False
+) -> zipfile.ZipFile:
+    r = (
+        _get_official(url, session, HEADERS)
+        if official
+        else session.get(url, timeout=30, headers=HEADERS)
+    )
     r.raise_for_status()
     content_length = r.headers.get("Content-Length")
     if content_length and int(content_length) > MAX_FILE_BYTES:
@@ -268,47 +366,54 @@ def _open_zip_from_url(url: str, session: requests.Session) -> zipfile.ZipFile:
         raise ValueError(f"URL does not point to a valid XLSX file: {url}") from exc
 
 
-def _discover_xlsx_url(page_url: str, session: requests.Session) -> str:
-    r = session.get(page_url, timeout=30, headers=HEADERS)
-    r.raise_for_status()
-    html = r.text
+def _discover_xlsx_urls(
+    page_url: str, session: requests.Session
+) -> dict[str, int | None]:
+    page = _get_official(page_url, session, HEADERS)
+    soup = BeautifulSoup(page.text, "html.parser")
+    if _INTERSTITIAL_TEXT in soup.get_text(" "):
+        targets = set()
+        for anchor in soup.find_all("a", href=True):
+            target = urljoin(page.url, str(anchor["href"]))
+            parsed = urlsplit(target)
+            params = parse_qs(parsed.query)
+            if (
+                _official_url(target)
+                and parsed.path.lower() == "/vismo/osnova.asp"
+                and params.get("id_osnovy") == ["2523"]
+                and params.get("xpr") == ["1"]
+            ):
+                targets.add(target)
+        if len(targets) != 1:
+            raise ValueError("City website returned an invalid confirmation link")
+        page = _get_official(targets.pop(), session, {**HEADERS, "Referer": page.url})
+        soup = BeautifulSoup(page.text, "html.parser")
+        if _INTERSTITIAL_TEXT in soup.get_text(" "):
+            raise ValueError("City website still requires confirmation")
 
-    anchors = re.findall(
-        r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
-        html,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-
-    def score_link(href: str, text: str) -> int:
-        h = href.lower()
-        t = re.sub(r"\s+", " ", text).strip().lower()
-        score = 0
-        if ".xlsx" in h:
-            score += 10
-        if "file.ashx" in h:
-            score += 3
-        if "xlsx" in t:
-            score += 5
-        if "svoz" in t:
-            score += 3
-        if "kalend" in t:
-            score += 3
-        return score
-
-    ranked: list[tuple[int, str]] = []
-    for href, text in anchors:
-        h = href.lower()
-        if ".xlsx" in h or "file.ashx" in h:
-            ranked.append((score_link(href, text), href))
-
-    if ranked:
-        ranked.sort(reverse=True, key=lambda x: x[0])
-        return urljoin(page_url, ranked[0][1])
-
-    # Fallback: try any href mentioning XLSX, even outside <a> tags
-    hrefs = re.findall(r'href=["\']([^"\']+)["\']', html, flags=re.IGNORECASE)
-    candidates = [h for h in hrefs if ".xlsx" in h.lower() or "file.ashx" in h.lower()]
-    if not candidates:
-        raise ValueError("No XLSX link found on the page")
-
-    return urljoin(page_url, candidates[0])
+    links: dict[str, int | None] = {}
+    for anchor in soup.find_all("a", href=True):
+        label = " ".join(anchor.get_text(" ", strip=True).split())
+        target = urljoin(page.url, str(anchor["href"]))
+        path = urlsplit(target).path.lower()
+        if not _official_url(target) or not re.search(
+            r"svozový\s+kalendář", label, re.I
+        ):
+            continue
+        if not (
+            path.endswith(".xlsx")
+            or (path.endswith("/file.ashx") and "xlsx" in label.lower())
+        ):
+            continue
+        match = re.search(r"\b(20\d{2})\b", label)
+        links[target] = int(match.group(1)) if match else None
+    if not links:
+        raise ValueError("No XLSX waste collection calendar found on the city page")
+    relevant = {
+        url: year
+        for url, year in links.items()
+        if year is None or year >= dt.date.today().year
+    }
+    if not relevant:
+        raise ValueError("Published waste collection calendars have expired")
+    return relevant
